@@ -55,6 +55,64 @@
 #import "NSString+URIQuery.h"
 #import "BkmxAppDel.h"
 #import "ProfileInfoCache.h"
+#import <sys/stat.h>
+#import <fcntl.h>
+#import <dirent.h>
+#import <unistd.h>
+
+/* Non-destructive probe: can this process currently read `path`?  For a
+   directory, attempts to open it; for a file, attempts to open it O_RDONLY.
+   Returns NO on a TCC/POSIX denial, YES when the read would succeed.  A path
+   that does not exist returns YES — nothing is being denied (the caller decides
+   whether a missing file is an error; we answer only the access question). */
+static BOOL ChromyPathIsReadable(NSString* path) {
+    const char* fsPath = path.fileSystemRepresentation ;
+    struct stat st ;
+    if (stat(fsPath, &st) != 0) {
+        return (errno == ENOENT) ;
+    }
+    if ((st.st_mode & S_IFMT) == S_IFDIR) {
+        DIR* dir = opendir(fsPath) ;
+        if (dir != NULL) {
+            closedir(dir) ;
+            return YES ;
+        }
+        return NO ;
+    }
+    int fd = open(fsPath, O_RDONLY) ;
+    if (fd >= 0) {
+        close(fd) ;
+        return YES ;
+    }
+    return NO ;
+}
+
+/* Explains, as an informational note (NOT an "Internal Error"), why a Chromium
+   data file could not be read.  A nil result from -[NSData initWithContentsOfFile:]
+   carries no NSError, so a macOS permission denial — these browser-data folders
+   became protected in macOS 27 — is indistinguishable from a genuinely missing
+   or corrupt file.  We disambiguate by probing access:
+     • no access  → this process has not been granted the browser's data folder
+     • has access → the file is missing or otherwise unreadable
+   `site` is a short caller tag, logged in [brackets], identifying which read
+   failed: 1 = -ignoredBranchesInRootFromDisk, 2 = -readExternalStyle1ForPolarity:,
+   3 = +localStateDicOnceForHomePath:. */
+static void ChromyLogUnreadableFile(int site, id who, NSString* path) {
+    NSString* msg ;
+    if (path.length == 0) {
+        msg = [NSString stringWithFormat:
+               @"no file path available to read [%d], for %@", site, who] ;
+    } else if (!ChromyPathIsReadable(path)) {
+        msg = [NSString stringWithFormat:
+               @"no permission to read [%d] %@, for %@.  Grant access to this browser's data folder, or the browser may not be installed.",
+               site, path, who] ;
+    } else {
+        msg = [NSString stringWithFormat:
+               @"could not read [%d] %@, for %@.  Folder access is OK, so the file is missing or unreadable.",
+               site, path, who] ;
+    }
+    [[BkmxBasis sharedBasis] logString:msg] ;
+}
 
 @interface NSString (RemoveProfilePathComponent)
 
@@ -341,7 +399,7 @@ NSString* const constKeyState = @"state" ;
                 }
             }
         } else {
-            NSLog(@"Internal Error 684-1094 could not read data in %@", path) ;
+            ChromyLogUnreadableFile(1, self, path) ;
         }
     } else {
         NSLog(@"Internal Error 684-1096") ;
@@ -520,7 +578,7 @@ NSString* const constKeyState = @"state" ;
     else {
         NSData* data = [NSData dataWithContentsOfFile:path];
         if (!data) {
-            NSLog(@"Internal Error 684-1094 %@\n%@", self, error) ;
+            ChromyLogUnreadableFile(2, self, path) ;
         }
         else {
             ok = [self makeStarksFromJsonData:data
@@ -682,7 +740,7 @@ end:;
             NSLog(@"Internal Error 562-8489 %@", msg) ;
         }
     } else {
-        NSLog(@"Internal Error 684-1094 could not read %@\n%@", self, path) ;
+        ChromyLogUnreadableFile(3, self, path) ;
     }
 
     return tree;
